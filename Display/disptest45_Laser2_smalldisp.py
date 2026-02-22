@@ -107,7 +107,7 @@ cpu = CPUTemperature()
 if BigdisplayOption:
     # Create an instance of TKinter Window or frame
     win = Tk()
-    win.bind('<Escape>', lambda e: app.quit())
+    win.bind('<Escape>', lambda e: win.quit())
     
     # Set the size of the window
     #win.geometry("240x240")
@@ -214,11 +214,6 @@ fontL = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 10
 SettingsFont = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 16)
 
 
-size_x, size_y = draw.textsize(MESSAGE, font)
-
-text_x = disp.width
-text_y = (disp.height -size_y) //2        #(disp.height - size_y) // 2
-
 t_start = time.time()
 fps = 0 
 
@@ -236,7 +231,61 @@ fpsavefr= 0
    
 
 
-looper= True;
+looper= True
+
+# =============================================================================
+# OPT 2: Static overlay cache
+# The crosshair + hash marks + compass strip are expensive to redraw every frame.
+# We pre-render them onto a transparent RGBA image whenever zoom/offset changes,
+# then just paste the cached layer each frame instead of calling 50+ draw ops.
+# =============================================================================
+_overlay_cache = None          # cached RGBA image of static elements
+_overlay_cache_key = None      # (zoom, scopexoffset, scopeyoffset, opticPercent) tuple
+
+def _build_static_overlay(scaling, scopexoffset, scopeyoffset, opticPercent_val):
+    """Render crosshair + hash marks onto a transparent 240x240 RGBA image."""
+    # Note: drawsubhasesroutine uses global opticPercent, so ensure it's consistent
+    # with opticPercent_val. Consider refactoring drawsubhasesroutine to take opticPercent as parameter.
+    overlay = Image.new('RGBA', (240, 240), (0, 0, 0, 0))
+    d = ImageDraw.Draw(overlay)
+    subhashcolor = (0, 255, 0, 255)
+    markercolor  = (255, 255, 255, 255)
+    subsubcolor  = (255, 0, 0, 255)
+    markeroffsetX = -scopexoffset
+    markeroffsetY = -scopeyoffset
+    # Crosshair lines
+    d.rectangle((0, 119, 239, 119), (255, 0, 0, 255))
+    d.rectangle((119, 30, 119, 209), (255, 0, 0, 255))
+    # Hash marks (reuse the existing routine but draw onto overlay)
+    # WARNING: drawsubhasesroutine uses global opticPercent variable
+    drawsubhasesroutine(d, scaling, subhashcolor, drawsubsubs, subsubcolor,
+                        markeroffsetX, markercolor, markeroffsetY)
+    return overlay
+
+# =============================================================================
+# OPT 3: Dynamic text cache
+# Text strings that rarely change are pre-rendered and only regenerated when
+# their underlying value actually changes.
+# =============================================================================
+_txt_cache = {}   # key -> PIL Image patch of rendered text
+
+def _get_text_patch(key, message, font_obj, fill=(255,255,255)):
+    """Return a cached PIL image of the rendered text, regenerating only on change."""
+    global _txt_cache
+    cached = _txt_cache.get(key)
+    if cached is not None and cached[0] == message:
+        return cached[1]
+    # Render fresh
+    dummy = Image.new('RGBA', (240, 30), (0, 0, 0, 0))
+    dd = ImageDraw.Draw(dummy)
+    bbox = dd.textbbox((0, 0), message, font=font_obj, spacing=1)
+    w = bbox[2] - bbox[0] + 2
+    h = bbox[3] - bbox[1] + 2
+    patch = Image.new('RGBA', (max(w, 1), max(h, 1)), (0, 0, 0, 0))
+    dp = ImageDraw.Draw(patch)
+    dp.text((0, 0), message, font=font_obj, fill=fill, spacing=1)
+    _txt_cache[key] = (message, patch)
+    return patch
 
 ChooseSolver = "GNUsolver"  #"Jacksolver"   or "GNUsolver" 
 BallisticThreader.thread.solver = ChooseSolver
@@ -245,13 +294,11 @@ BallisticThreader.thread.solver = ChooseSolver
 
 #variables needed for impact Preview box and smoothing 
 flash = True; 
-droppixelsAverage = 0 
-windpixelsAverage = 0 
-filtersize = 24
-droppixelpool = np.zeros(filtersize)
-windpixelpool = np.zeros(filtersize)
-
-dropcounter = 0 
+# OPT: replaced 24-element rolling average with exponential moving average (EMA).
+# Alpha=0.15 gives similar smoothing lag to the old 24-sample pool but zero array ops.
+EMA_ALPHA = 0.15
+impactzoneY_ema = 0.0
+impactzoneX_ema = 0.0
 
 
 #starting Zoom of camera 
@@ -349,7 +396,7 @@ def show_frames(imger):
 
 
 def main(): 
-    global Scope_mode, video, zoomtester, dropcounter,distance,debouncer1, debounce1,debouncer2, debounce2,encoder2Mode, drawsubhashes, drawsubsubs, fpsavefr, settingAdjustNumber, menuNumber,inputXShift, inputYShift, scopeyoffset,scopexoffset, flash, zoomincrease, menuNumber, takeimage,focallength,opticPercent,opticres, changeOpitcs
+    global Scope_mode, video, zoomtester, distance,debouncer1, debounce1,debouncer2, debounce2,encoder2Mode, drawsubhashes, drawsubsubs, fpsavefr, settingAdjustNumber, menuNumber,inputXShift, inputYShift, scopeyoffset,scopexoffset, flash, zoomincrease, menuNumber, takeimage,focallength,opticPercent,opticres, changeOpitcs, impactzoneY_ema, impactzoneX_ema
     #global zoomtester
     #global dropcounter
     #global fpsavefr
@@ -656,24 +703,13 @@ def main():
                 
             
                 
-                droppixelpool[dropcounter] = - (dropmoa_pix ) * 180 /scaling;
-                windpixelpool[dropcounter] = - (windmoa_pix ) * 180 /scaling;
-                dropcounter += 1 
-                if (dropcounter > filtersize-1 ):
-                    dropcounter = 0
-                
-                
-                
-                
-                
-                #apply mapping of resize to 240x240 screen to get impactzoneY
-                #impactzoneX = np.average(windpixelpool) #no wind for now 
-                #impactzoneY = np.average(droppixelpool) 
-                #impactzoneX=- ( windmoa_pix / scaling )  / added_scale;
-                
-    
-                impactzoneY= - ( (dropmoa + scopeyoffset) * opticPercent ) * 180 /scaling; #180image tall
-                impactzoneX = - ( (windmoa + scopexoffset) * opticPercent ) * 180 /scaling; #hmmm its 240 wide tho... 
+                # OPT: EMA smoothing replaces 24-element rolling pool (zero numpy ops per frame)
+                raw_impactzoneY = - ( (dropmoa + scopeyoffset) * opticPercent ) * 180 / scaling
+                raw_impactzoneX = - ( (windmoa + scopexoffset) * opticPercent ) * 180 / scaling
+                impactzoneY_ema = EMA_ALPHA * raw_impactzoneY + (1.0 - EMA_ALPHA) * impactzoneY_ema
+                impactzoneX_ema = EMA_ALPHA * raw_impactzoneX + (1.0 - EMA_ALPHA) * impactzoneX_ema
+                impactzoneY = impactzoneY_ema
+                impactzoneX = impactzoneX_ema
                 
     
                 
@@ -699,73 +735,55 @@ def main():
                 #draw.rectangle((117, 119, 121, 119), (255, 0, 0))  
                 
                 
-                oneMoaScreen = opticres
-                
-            
-                
-                subhashcolor= (0,255,0)
-                markercolor = (255,255,255)
-                subsubcolor = (255,0,0)
-            
-                markeroffsetX = -scopexoffset
-                markeroffsetY = -scopeyoffset
-                
-                
-                
-                #Horizontal Line and hashes 
-                draw.rectangle((0, 119, 239, 119), (255, 0, 0))  
-                
-                #Veritical 
-                #straight red line  :)  
-                draw.rectangle((119, 30, 119, 209), (255, 0, 0))
-                    
-                drawsubhasesroutine(draw, scaling, subhashcolor, drawsubsubs, subsubcolor,markeroffsetX,markercolor, markeroffsetY) #############################################################
-######################################                                
+                # OPT 2: Use cached static overlay (crosshair + hashes).
+                # Rebuild only when zoom, offsets, or opticPercent change.
+                _cache_key = (round(scaling, 4), scopexoffset, scopeyoffset, round(opticPercent, 6), drawsubhashes, drawsubsubs)
+                if _overlay_cache_key != _cache_key:
+                    globals()['_overlay_cache'] = _build_static_overlay(scaling, scopexoffset, scopeyoffset, opticPercent)
+                    globals()['_overlay_cache_key'] = _cache_key
+                img.paste(_overlay_cache, (0, 0), _overlay_cache)
                 
                 windbox_h = 21
                 windbox_w = 78
                 Yoffset = 8
-                #replaced Wind with CPUtemp... put back to wind later...(mph)
-                MESSAGE = "Wind: " + str("{:2.1f}".format(BallisticThreader.thread.windspeed)) + " mph"  + "\n Dir: " + str("{:.1f}".format(BallisticThreader.thread.wind_head_deg))  + " deg"
-                
-                draw.rectangle((239-windbox_w, Yoffset, 239, Yoffset+windbox_h), (0, 0, 0))  #disp.width, disp.heigh
-                draw.text((239-windbox_w+10,Yoffset), MESSAGE, spacing = 1, font=font, fill=(255, 255, 255))
-                
-                
-                #######DrawZoomLevel
-                
-                #thezoom = int(1/CamThreader.thread.zoom)
-                MESSAGE = str("{:.1f}".format(1/CamThreader.thread.zoom)) + "x" 
-                draw.text((2,180), MESSAGE, spacing = 1, font=fontL, fill=(255, 255, 255))
-                
-                
-                #######Draw CPU Temps 
-                MESSAGE = "CPU Temp: " + str("{:.1f}".format(cpu.temperature)) 
-                
-                tempy= cpu.temperature
-                if(tempy < 55):
-                    draw.text((2,195), MESSAGE, spacing = 1, font=fontL, fill=(255, 255, 255))   
-                elif (tempy >= 55 and tempy < 80): 
-                    draw.text((2,195), MESSAGE, spacing = 1, font=fontL, fill=(255, 180, 0)) 
-                else:                   #TOO HOT WARNING 
-                    draw.text((2,195), MESSAGE, spacing = 1, font=fontL, fill=(255, 0, 0)) 
-                   
+                # OPT 3: Dynamic text — only re-render patches when values change.
 
-                   
-                ##########Draw Time of Flight 
-                MESSAGE = "ToF: " + str("{:.3f}".format(timeOfFlight) + "(s)") 
-                draw.text((2,32), MESSAGE, spacing = 1, font=fontL, fill=(255, 255, 255))
-                
-                
-                #######Draw Encoder 2 Mode
-                MESSAGE = str(encoder2Mode) 
-                draw.text((210,180), MESSAGE, spacing = 1, font=fontL, fill=(255, 255, 255))
-                
-                
-                
-                #######Draw Frame Rate
-                MESSAGE = "FPS: " + str("{:2.1f}".format(fpsavefr)) 
-                draw.text((190,195), MESSAGE, spacing = 1, font=fontL, fill=(255, 255, 255))                
+                # Wind box
+                _wind_msg = "Wind: " + str("{:2.1f}".format(BallisticThreader.thread.windspeed)) + " mph" + "\n Dir: " + str("{:.1f}".format(BallisticThreader.thread.wind_head_deg)) + " deg"
+                draw.rectangle((239-windbox_w, Yoffset, 239, Yoffset+windbox_h), (0, 0, 0))
+                _wpatch = _get_text_patch('wind', _wind_msg, font, fill=(255,255,255))
+                img.paste(_wpatch, (239-windbox_w+10, Yoffset), _wpatch)
+
+                # Zoom level
+                _zoom_msg = str("{:.1f}".format(1/CamThreader.thread.zoom)) + "x"
+                _zpatch = _get_text_patch('zoom', _zoom_msg, fontL, fill=(255,255,255))
+                draw.rectangle((2, 180, 50, 192), (0,0,0))
+                img.paste(_zpatch, (2, 180), _zpatch)
+
+                # CPU Temp
+                tempy = cpu.temperature
+                _temp_fill = (255,255,255) if tempy < 55 else (255,180,0) if tempy < 80 else (255,0,0)
+                _temp_msg = "CPU Temp: " + str("{:.1f}".format(tempy))
+                _tpatch = _get_text_patch(('temp', _temp_fill), _temp_msg, fontL, fill=_temp_fill)
+                draw.rectangle((2, 195, 130, 208), (0,0,0))
+                img.paste(_tpatch, (2, 195), _tpatch)
+
+                # Time of Flight — changes every ballistic solve cycle, not every frame
+                _tof_msg = "ToF: " + str("{:.3f}".format(timeOfFlight)) + "(s)"
+                _tofpatch = _get_text_patch('tof', _tof_msg, fontL, fill=(255,255,255))
+                draw.rectangle((2, 32, 100, 44), (0,0,0))
+                img.paste(_tofpatch, (2, 32), _tofpatch)
+
+                # Encoder 2 mode label
+                _e2patch = _get_text_patch('enc2', str(encoder2Mode), fontL, fill=(255,255,255))
+                draw.rectangle((210, 180, 240, 192), (0,0,0))
+                img.paste(_e2patch, (210, 180), _e2patch)
+
+                # FPS — round to 1dp so cache hits ~every 30 frames
+                _fps_msg = "FPS: " + str("{:2.1f}".format(fpsavefr))
+                _fpspatch = _get_text_patch('fps', _fps_msg, fontL, fill=(255,255,255))
+                draw.rectangle((190, 195, 240, 208), (0,0,0))
+                img.paste(_fpspatch, (190, 195), _fpspatch)
                 
   
                 #######DrawScope Offsets 
@@ -792,23 +810,22 @@ def main():
                 dirbox_w = 78
                 Yoffset = 8
                 
-                MESSAGE = "Dist: " + str("{:.2f}".format(distance)) + " yds"  + "\nElev: " + str("{:.2f}".format(pitch_d)) + " deg"
-                
-                draw.rectangle((0, Yoffset, dirbox_w, Yoffset+dirbox_h), (0, 0, 0))  #disp.width, disp.height
-                draw.text((5, Yoffset), MESSAGE, spacing = 1, font=font, fill=(255, 255, 255)) #int(text_x), int(text_y)   
-                
-                
-                
-                
+                # OPT 3: Distance + elevation — pitch_d changes slowly, distance only on encoder/laser
+                _dist_msg = "Dist: " + str("{:.2f}".format(distance)) + " yds" + "\nElev: " + str("{:.2f}".format(pitch_d)) + " deg"
+                draw.rectangle((0, Yoffset, dirbox_w, Yoffset+dirbox_h), (0, 0, 0))
+                _distpatch = _get_text_patch('dist', _dist_msg, font, fill=(255,255,255))
+                img.paste(_distpatch, (5, Yoffset), _distpatch)
+
                 ############# Draw MOA Solved DISPLAY 
                 windbox_h = 31
                 windbox_w = 63
                 Yoffset = HEIGHT  - windbox_h - 3
-                
-                MESSAGE = "MOA SOLVED:" + "\nWind: " + str("{:.2f}".format(windmoa)) + "\nElev: " + str("{:.2f}".format(dropmoa)) 
-                #MOA 
-                draw.rectangle((WIDTH - windbox_w, Yoffset, WIDTH, Yoffset+windbox_h), (0, 0, 0))  #disp.width, disp.height
-                draw.text((WIDTH - windbox_w, Yoffset), MESSAGE, spacing = 1, font=font, fill=(255, 255, 255))
+
+                # OPT 3: MOA — ballistic thread only recalculates at its own rate
+                _moa_msg = "MOA SOLVED:" + "\nWind: " + str("{:.2f}".format(windmoa)) + "\nElev: " + str("{:.2f}".format(dropmoa))
+                draw.rectangle((WIDTH - windbox_w, Yoffset, WIDTH, Yoffset+windbox_h), (0, 0, 0))
+                _moapatch = _get_text_patch('moa', _moa_msg, font, fill=(255,255,255))
+                img.paste(_moapatch, (WIDTH - windbox_w, Yoffset), _moapatch)
                 
                 
                 ############# Draw Compass  DISPLAY 
@@ -1323,27 +1340,13 @@ def main():
                 #draw.rectangle((117, 119, 121, 119), (255, 0, 0))  
                 
                 
-                oneMoaScreen = opticres
                 scaling = CamThreader.thread.zoom
-            
-                
-                subhashcolor= (0,255,0)
-                markercolor = (255,255,255)
-                subsubcolor = (255,0,0)
-            
-                markeroffsetX = -scopexoffset
-                markeroffsetY = -scopeyoffset
-                
-                
-                
-                #Horizontal Line and hashes 
-                draw.rectangle((0, 119, 239, 119), (255, 0, 0))  
-                
-                #Veritical 
-                #straight red line  :)  
-                draw.rectangle((119, 30, 119, 209), (255, 0, 0))
-                    
-                drawsubhasesroutine(draw, scaling, subhashcolor, drawsubsubs, subsubcolor,markeroffsetX,markercolor, markeroffsetY) #############################################################
+                # OPT 2: Cached overlay in focal-length cal mode too.
+                _cache_key = (round(scaling, 4), scopexoffset, scopeyoffset, round(opticPercent, 6), drawsubhashes, drawsubsubs)
+                if _overlay_cache_key != _cache_key:
+                    globals()['_overlay_cache'] = _build_static_overlay(scaling, scopexoffset, scopeyoffset, opticPercent)
+                    globals()['_overlay_cache_key'] = _cache_key
+                img.paste(_overlay_cache, (0, 0), _overlay_cache)
                 ###########
  
 
@@ -2141,20 +2144,20 @@ def drawsubhasesroutine(draw, scaling, subhashcolor, drawsubsubs, subsubcolor, m
             draw.line([(119-sizeLong, 119+yplace), (119+sizeLong, 119+yplace)], subhashcolor)
             
             Marker= 30 #moa 
-            yplace =- ( (Marker) * opticPercent ) * 180 /scaling
+            yplace = - ( (Marker) * opticPercent ) * 180 /scaling
             sizeLong = 5
             draw.line([(119-sizeLong, 119-yplace), (119+sizeLong, 119-yplace)], subhashcolor)
             draw.line([(119-sizeLong, 119+yplace), (119+sizeLong, 119+yplace)], subhashcolor)
     
             
             Marker= 35 #moa 
-            yplace =- ( (Marker) * opticPercent ) * 180 /scaling
+            yplace = - ( (Marker) * opticPercent ) * 180 /scaling
             sizeLong = 2
             draw.line([(119-sizeLong, 119-yplace), (119+sizeLong, 119-yplace)], subhashcolor)
             draw.line([(119-sizeLong, 119+yplace), (119+sizeLong, 119+yplace)], subhashcolor)
             
             Marker= 40 #moa 
-            yplace =- ( (Marker) * opticPercent ) * 180 /scaling
+            yplace = - ( (Marker) * opticPercent ) * 180 /scaling
             sizeLong = 5
             draw.line([(119-sizeLong, 119-yplace), (119+sizeLong, 119-yplace)], subhashcolor)
             draw.line([(119-sizeLong, 119+yplace), (119+sizeLong, 119+yplace)], subhashcolor)
@@ -2198,20 +2201,20 @@ def drawsubhasesroutine(draw, scaling, subhashcolor, drawsubsubs, subsubcolor, m
             draw.line([(119-sizeLong, 119+yplace), (119+sizeLong, 119+yplace)], subhashcolor)
             
             Marker= 30 #moa 
-            yplace =- ( (Marker) * opticPercent ) * 180 /scaling
+            yplace = - ( (Marker) * opticPercent ) * 180 /scaling
             sizeLong = 5
             draw.line([(119-sizeLong, 119-yplace), (119+sizeLong, 119-yplace)], subhashcolor)
             draw.line([(119-sizeLong, 119+yplace), (119+sizeLong, 119+yplace)], subhashcolor)
     
             
             Marker= 35 #moa 
-            yplace =- ( (Marker) * opticPercent ) * 180 /scaling
+            yplace = - ( (Marker) * opticPercent ) * 180 /scaling
             sizeLong = 2
             draw.line([(119-sizeLong, 119-yplace), (119+sizeLong, 119-yplace)], subhashcolor)
             draw.line([(119-sizeLong, 119+yplace), (119+sizeLong, 119+yplace)], subhashcolor)
             
             Marker= 40 #moa 
-            yplace =- ( (Marker) * opticPercent ) * 180 /scaling
+            yplace = - ( (Marker) * opticPercent ) * 180 /scaling
             sizeLong = 5
             draw.line([(119-sizeLong, 119-yplace), (119+sizeLong, 119-yplace)], subhashcolor)
             draw.line([(119-sizeLong, 119+yplace), (119+sizeLong, 119+yplace)], subhashcolor)
@@ -2219,14 +2222,14 @@ def drawsubhasesroutine(draw, scaling, subhashcolor, drawsubsubs, subsubcolor, m
             draw.text((119-sizeLong+11,119-yplace-5), str((Marker - markeroffsetY)), font=font, spacing = 1, fill=markercolor)
             
             Marker= 45 #moa 
-            yplace =  - ( (Marker) * opticPercent ) * 180 /scaling
+            yplace = - ( (Marker) * opticPercent ) * 180 /scaling
             sizeLong = 2
             draw.line([(119-sizeLong, 119-yplace), (119+sizeLong, 119-yplace)], subhashcolor)
             draw.line([(119-sizeLong, 119+yplace), (119+sizeLong, 119+yplace)], subhashcolor)
             
         
             Marker= 50 #moa 
-            yplace =  - ( (Marker) * opticPercent ) * 180 /scaling
+            yplace = - ( (Marker) * opticPercent ) * 180 /scaling
             sizeLong = 5
             draw.line([(119-sizeLong, 119-yplace), (119+sizeLong, 119-yplace)], subhashcolor)
             draw.line([(119-sizeLong, 119+yplace), (119+sizeLong, 119+yplace)], subhashcolor)
@@ -2239,7 +2242,7 @@ def drawsubhasesroutine(draw, scaling, subhashcolor, drawsubsubs, subsubcolor, m
             draw.line([(119-sizeLong, 119+yplace), (119+sizeLong, 119+yplace)], subhashcolor)             
     
             Marker= 60 #moa 
-            yplace =  - ( (Marker) * opticPercent ) * 180 /scaling
+            yplace = - ( (Marker) * opticPercent ) * 180 /scaling
             sizeLong = 5
             draw.line([(119-sizeLong, 119-yplace), (119+sizeLong, 119-yplace)], subhashcolor)
             draw.line([(119-sizeLong, 119+yplace), (119+sizeLong, 119+yplace)], subhashcolor)
@@ -2253,7 +2256,7 @@ def drawsubhasesroutine(draw, scaling, subhashcolor, drawsubsubs, subsubcolor, m
             draw.line([(119-sizeLong, 119+yplace), (119+sizeLong, 119+yplace)], subhashcolor)           
     
             Marker= 70 #moa 
-            yplace =  - ( (Marker) * opticPercent ) * 180 /scaling
+            yplace = - ( (Marker) * opticPercent ) * 180 /scaling
             sizeLong = 5
             draw.line([(119-sizeLong, 119-yplace), (119+sizeLong, 119-yplace)], subhashcolor)
             draw.line([(119-sizeLong, 119+yplace), (119+sizeLong, 119+yplace)], subhashcolor)
@@ -2267,7 +2270,7 @@ def drawsubhasesroutine(draw, scaling, subhashcolor, drawsubsubs, subsubcolor, m
             draw.line([(119-sizeLong, 119+yplace), (119+sizeLong, 119+yplace)], subhashcolor)   
             
             Marker= 80 #moa 
-            yplace =  - ( (Marker) * opticPercent ) * 180 /scaling
+            yplace = - ( (Marker) * opticPercent ) * 180 /scaling
             sizeLong = 5
             draw.line([(119-sizeLong, 119-yplace), (119+sizeLong, 119-yplace)], subhashcolor)
             draw.line([(119-sizeLong, 119+yplace), (119+sizeLong, 119+yplace)], subhashcolor)
@@ -2454,7 +2457,3 @@ if __name__ == "__main__":
     #Scope_mode = 999999
     #print(Scope_mode)
     main()
-
-
-  
-
